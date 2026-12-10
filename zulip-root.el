@@ -56,6 +56,9 @@
 (defvar-local zulip-root--topic-tasks nil
   "Appkit task queue owning bounded topic hydration for this root view.")
 
+(defvar-local zulip-root--topic-render-time nil
+  "When this root view last redrew for an arriving topic list, or nil.")
+
 (cl-defstruct (zulip-root--entry
                (:constructor zulip-root--entry-create))
   key
@@ -120,8 +123,8 @@ never pass through this helper and remain opaque strings everywhere."
 
 (defun zulip-root--decimal-id< (left right)
   "Compare opaque decimal strings LEFT and RIGHT without numeric conversion."
-  (let ((left (and left (replace-regexp-in-string "\\`0+" "" left)))
-        (right (and right (replace-regexp-in-string "\\`0+" "" right))))
+  (let ((left (and left (zulip-state--strip-leading-zeros left)))
+        (right (and right (zulip-state--strip-leading-zeros right))))
     (setq left (if (string-empty-p (or left "")) "0" left)
           right (if (string-empty-p (or right "")) "0" right))
     (or (< (length left) (length right))
@@ -246,9 +249,19 @@ never pass through this helper and remain opaque strings everywhere."
   "Return unread metric key for CHANNEL-ID."
   (cons 'channel channel-id))
 
+(defvar zulip-root--folded-topic-names
+  (make-hash-table :test #'eq :weakness 'key)
+  "Lowercased topic names, keyed by the name strings themselves.
+
+Every navigator projection builds keys for all cached topics, and the name
+strings live on in the topic cache and the unread state between projections,
+so each is lowercased only once.")
+
 (defun zulip-root--metric-key-topic (channel-id topic)
   "Return unread metric key for TOPIC in CHANNEL-ID."
-  (list 'topic channel-id (downcase topic)))
+  (list 'topic channel-id
+        (or (gethash topic zulip-root--folded-topic-names)
+            (puthash topic (downcase topic) zulip-root--folded-topic-names))))
 
 (defun zulip-root--dm-entry-key (participant-ids)
   "Return stable root entry key for exact PARTICIPANT-IDS."
@@ -257,10 +270,14 @@ never pass through this helper and remain opaque strings everywhere."
 (defun zulip-root--metric-add (table key mentioned-p)
   "Increment unread metric TABLE at KEY and optionally MENTIONED-P."
   (when key
-    (let ((metric (copy-tree (or (gethash key table) '(0 . 0)))))
+    ;; TABLE is built fresh by `zulip-root--unread-metrics', so its metric
+    ;; conses are its own and are counted up in place.
+    (let ((metric (gethash key table)))
+      (unless metric
+        (setq metric (cons 0 0))
+        (puthash key metric table))
       (setcar metric (1+ (car metric)))
-      (when mentioned-p (setcdr metric (1+ (cdr metric))))
-      (puthash key metric table))))
+      (when mentioned-p (setcdr metric (1+ (cdr metric)))))))
 
 (defun zulip-root--unread-metrics (state)
   "Return row-keyed unread and mention metrics for STATE."
@@ -307,10 +324,11 @@ MESSAGE supplies the latest locally cached message and CHANNEL-NAME supplies
 display context.  MAX-MESSAGE-ID is an opaque decimal string from server topic
 metadata; it is compared without numeric conversion."
   (when (and channel-id (stringp topic))
+    ;; TABLE is built fresh by `zulip-root--topic-table', so its models are
+    ;; its own and are updated in place.
     (let* ((key (zulip-root--metric-key-topic channel-id topic))
-           (model (copy-sequence
-                   (or (gethash key table)
-                       (list :channel-id channel-id :name topic)))))
+           (model (or (gethash key table)
+                      (list :channel-id channel-id :name topic))))
       (when (and channel-name
                  (not (string-empty-p (format "%s" channel-name))))
         (setq model (plist-put model :channel-name
@@ -392,46 +410,61 @@ metadata; it is compared without numeric conversion."
      topic-table)
     by-channel))
 
-(defun zulip-root--topic-priority< (metrics channel-id left right)
-  "Return non-nil when LEFT is more useful than RIGHT in CHANNEL-ID.
+(defun zulip-root--topic-priority< (left right)
+  "Return non-nil when ranked topic LEFT is more useful than RIGHT.
 
-Unread and mentioned topics come first.  Remaining recency uses only opaque
-decimal message-ID comparison.  METRICS contains the cached unread counts."
-  (let* ((left-name (plist-get left :name))
-         (right-name (plist-get right :name))
-         (left-metric
-          (zulip-root--metric
-           metrics (zulip-root--metric-key-topic channel-id left-name)))
-         (right-metric
-          (zulip-root--metric
-           metrics (zulip-root--metric-key-topic channel-id right-name)))
-         (left-id (plist-get left :max-message-id))
-         (right-id (plist-get right :max-message-id)))
+LEFT and RIGHT are ranked topics of one channel, vectors [TOPIC METRIC ID]
+from `zulip-root--rank-topics'.  Unread and mentioned topics come first.
+Remaining recency uses only opaque decimal message-ID comparison."
+  (let ((left-metric (aref left 1))
+        (right-metric (aref right 1))
+        (left-id (aref left 2))
+        (right-id (aref right 2)))
     (cond
      ((/= (cdr left-metric) (cdr right-metric))
       (> (cdr left-metric) (cdr right-metric)))
      ((/= (car left-metric) (car right-metric))
       (> (car left-metric) (car right-metric)))
-     ((and (zulip-root--decimal-id-p left-id)
-           (zulip-root--decimal-id-p right-id)
-           (zulip-root--decimal-id< right-id left-id))
-      t)
-     ((and (zulip-root--decimal-id-p left-id)
-           (zulip-root--decimal-id-p right-id)
-           (zulip-root--decimal-id< left-id right-id))
-      nil)
-     ((zulip-root--decimal-id-p left-id)
-      (not (zulip-root--decimal-id-p right-id)))
-     ((zulip-root--decimal-id-p right-id) nil)
+     ((and left-id right-id)
+      (or (> (length left-id) (length right-id))
+          (and (= (length left-id) (length right-id))
+               (string-lessp right-id left-id))))
+     (left-id t)
+     (right-id nil)
      (t
-      (string-lessp (downcase left-name) (downcase right-name))))))
+      (string-lessp (downcase (plist-get (aref left 0) :name))
+                    (downcase (plist-get (aref right 0) :name)))))))
+
+(defun zulip-root--rank-key-id (id)
+  "Return decimal string ID in comparable form, or nil when not decimal.
+
+Comparable IDs have no leading zeros, so that a longer one is greater and
+equally long ones compare as strings."
+  (when (zulip-root--decimal-id-p id)
+    (let ((stripped (zulip-state--strip-leading-zeros id)))
+      (if (string-empty-p stripped) "0" stripped))))
+
+(defun zulip-root--rank-topics (topics metrics channel-id)
+  "Return TOPICS of CHANNEL-ID ranked for root display, using METRICS.
+
+Each element is a vector [TOPIC METRIC ID]: the topic, its unread and
+mention counts and its comparable latest message ID.  They are computed once
+per topic, not on every comparison of the sort."
+  (sort (mapcar (lambda (topic)
+                  (vector topic
+                          (zulip-root--metric
+                           metrics
+                           (zulip-root--metric-key-topic
+                            channel-id (plist-get topic :name)))
+                          (zulip-root--rank-key-id
+                           (plist-get topic :max-message-id))))
+                topics)
+        #'zulip-root--topic-priority<))
 
 (defun zulip-root--prioritize-topics (topics metrics channel-id)
   "Return TOPICS ordered for root display in CHANNEL-ID using METRICS."
-  (sort (copy-sequence topics)
-        (lambda (left right)
-          (zulip-root--topic-priority<
-           metrics channel-id left right))))
+  (mapcar (lambda (ranked) (aref ranked 0))
+          (zulip-root--rank-topics topics metrics channel-id)))
 
 (defun zulip-root--visible-topics (topics metrics channel-id)
   "Return (VISIBLE . HIDDEN-COUNT) for CHANNEL-ID from TOPICS.
@@ -439,22 +472,17 @@ decimal message-ID comparison.  METRICS contains the cached unread counts."
 Every unread or mentioned topic is retained.  Other topics fill the remaining
 `zulip-root-visible-topics-per-channel' slots by display priority.  METRICS
 supplies cached unread and mention counts."
-  (let ((prioritized
-         (zulip-root--prioritize-topics topics metrics channel-id)))
+  (let ((ranked (zulip-root--rank-topics topics metrics channel-id)))
     (if (null zulip-root-visible-topics-per-channel)
-        (cons prioritized 0)
+        (cons (mapcar (lambda (entry) (aref entry 0)) ranked) 0)
       (let ((limit (max 0 zulip-root-visible-topics-per-channel))
             protected
             ordinary)
-        (dolist (topic prioritized)
-          (let ((metric
-                 (zulip-root--metric
-                  metrics
-                  (zulip-root--metric-key-topic
-                   channel-id (plist-get topic :name)))))
+        (dolist (entry ranked)
+          (let ((metric (aref entry 1)))
             (if (or (> (car metric) 0) (> (cdr metric) 0))
-                (push topic protected)
-              (push topic ordinary))))
+                (push (aref entry 0) protected)
+              (push (aref entry 0) ordinary))))
         (setq protected (nreverse protected)
               ordinary (nreverse ordinary))
         (let* ((room (max 0 (- limit (length protected))))
@@ -994,14 +1022,25 @@ to `zulip-root-visible-topics-per-channel'."
   "Return current root row width in columns."
   (zulip-root--update-fill-column))
 
-(defun zulip-root--sync (&optional force-keys)
-  "Reconcile native directory rows while preserving the selected topic."
+(defun zulip-root--sync (&optional force-keys entries)
+  "Reconcile native directory rows while preserving the selected topic.
+
+ENTRIES is the projection to show, computed here when nil."
   (zulip-root--update-fill-column)
   (appkit-directory-reconcile
    (appkit-directory-surface)
-   (mapcar #'zulip-root--directory-entry (zulip-root--project-entries))
+   (mapcar #'zulip-root--directory-entry
+           (or entries (zulip-root--project-entries)))
    :force-keys force-keys
    :preserve-position-p t))
+
+(defun zulip-root--sync-all ()
+  "Reconcile native directory rows, forcing every row to redraw.
+
+The projection is computed once, for both the keys and the rows."
+  (zulip-root--update-fill-column)
+  (let ((entries (zulip-root--project-entries)))
+    (zulip-root--sync (mapcar #'zulip-root--entry-key entries) entries)))
 
 (defun zulip-root--request-render (&optional force-keys)
   "Commit a navigator projection request for FORCE-KEYS."
@@ -1088,6 +1127,20 @@ MALFORMED-P denotes a successful HTTP response with an invalid payload."
         (puthash channel-id (zulip-root--topic-error-record result)
                  (zulip-root--topic-errors)))
       result)))
+
+(defun zulip-root--topic-render-due-p ()
+  "Return non-nil when an arriving topic list should redraw the navigator.
+
+That is when no other topic request is pending, or when the last such redraw
+is `zulip-root-topic-render-interval' seconds ago; a non-nil result counts as
+that redraw."
+  (let ((now (float-time)))
+    (when (or (not (appkit-task-queue-live-p zulip-root--topic-tasks))
+              (zerop (appkit-task-queue-total-count zulip-root--topic-tasks))
+              (null zulip-root--topic-render-time)
+              (>= (- now zulip-root--topic-render-time)
+                  zulip-root-topic-render-interval))
+      (setq zulip-root--topic-render-time now))))
 
 (defun zulip-root--topic-concurrency-limit ()
   "Return the validated topic hydration concurrency limit."
@@ -1460,12 +1513,18 @@ account topic cache."
        (push (appkit-command-cancel-effect key) zulip-runtime--commands))
       (`(response ,callback ,result)
        (funcall callback result)
-       (setq change (appkit-projection-change-create :full-p t :frame-p t)))
+       ;; While topics are being fetched, every channel's response is
+       ;; followed by its topic-result, which redraws when due.
+       (unless (and (appkit-task-queue-live-p zulip-root--topic-tasks)
+                    (> (appkit-task-queue-total-count zulip-root--topic-tasks)
+                       0))
+         (setq change (appkit-projection-change-create :full-p t :frame-p t))))
       (`(topic-result ,captured ,app ,epoch ,channel-id ,result)
        (when (and (eq captured account) (eq app (zulip-account-app account))
                   (= epoch (zulip-account-generation account)))
          (zulip-root--accept-topic-result (appkit-current-surface) channel-id result)
-         (setq change (appkit-projection-change-create :full-p t :frame-p t))))
+         (when (zulip-root--topic-render-due-p)
+           (setq change (appkit-projection-change-create :full-p t :frame-p t)))))
       (`(refresh ,force ,reset)
        (when reset
          (when (appkit-task-queue-live-p zulip-root--topic-tasks)
@@ -1486,14 +1545,12 @@ account topic cache."
    :merge #'appkit-projection-change-merge
    :render
    (lambda (_surface _app _model change)
-     (zulip-root--sync
-      (if (appkit-projection-change-geometry-p change)
-          (mapcar #'zulip-root--entry-key (zulip-root--project-entries))
-        (appkit-projection-change-keys change)))
+     (if (appkit-projection-change-geometry-p change)
+         (zulip-root--sync-all)
+       (zulip-root--sync (appkit-projection-change-keys change)))
      nil)
    :recover (lambda (_surface _app _model _condition)
-              (zulip-root--sync
-               (mapcar #'zulip-root--entry-key (zulip-root--project-entries)))
+              (zulip-root--sync-all)
               nil)
    :unmount (lambda (_surface) nil)))
 

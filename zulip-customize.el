@@ -94,6 +94,16 @@ HTTP process callbacks and projection work on Emacs's main execution thread."
   :type '(integer 1 *)
   :group 'zulip)
 
+(defcustom zulip-root-topic-render-interval 3
+  "Minimum seconds between navigator redraws while topics are being fetched.
+
+Each channel's topic list arriving would otherwise redraw the whole
+navigator, which on a large account blocks Emacs for a second or more per
+channel.  The redraw after the last pending channel always happens.  Set
+this option to 0 to redraw after every channel."
+  :type 'number
+  :group 'zulip)
+
 (defcustom zulip-root-visible-topics-per-channel 25
   "Maximum topic rows normally shown per channel in the navigator.
 

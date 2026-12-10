@@ -125,8 +125,22 @@ are copied so subsequent reducer operations cannot alter STATE."
    ((stringp key) (intern key))
    (t key)))
 
+(defvar zulip-state--key-variants-cache (make-hash-table :test #'equal)
+  "Memoized `zulip-state--key-variants' results, keyed by KEY.
+
+Every object field access needs KEY's variants, and computing them allocates
+strings and interns symbols; the set of keys is the fixed wire schema.")
+
 (defun zulip-state--key-variants (key)
-  "Return object key variants accepted for KEY."
+  "Return object key variants accepted for KEY.
+
+The result is shared between calls; callers must not modify it."
+  (or (gethash key zulip-state--key-variants-cache)
+      (puthash key (zulip-state--compute-key-variants key)
+               zulip-state--key-variants-cache)))
+
+(defun zulip-state--compute-key-variants (key)
+  "Return object key variants accepted for KEY, computed afresh."
   (let* ((symbol (zulip-state--canonical-key key))
          (name (and (symbolp symbol) (symbol-name symbol)))
          (alternate
@@ -301,10 +315,19 @@ Return DEFAULT when no accepted variant of KEY is present."
   "Return MESSAGE-ID's cached message in STATE."
   (gethash (zulip-state-message-id message-id) (zulip-state-messages state)))
 
+(defun zulip-state--strip-leading-zeros (id)
+  "Return decimal string ID without leading zeros.
+
+Zulip's IDs have none, so the common case returns ID itself without the
+regexp replacement: sorts compare IDs this way on every step."
+  (if (and (> (length id) 0) (eq (aref id 0) ?0))
+      (replace-regexp-in-string "\\`0+" "" id)
+    id))
+
 (defun zulip-state--decimal-id< (left right)
   "Compare canonical decimal IDs LEFT and RIGHT without numeric conversion."
-  (let ((left (replace-regexp-in-string "\\`0+" "" left))
-        (right (replace-regexp-in-string "\\`0+" "" right)))
+  (let ((left (zulip-state--strip-leading-zeros left))
+        (right (zulip-state--strip-leading-zeros right)))
     (setq left (if (string-empty-p left) "0" left)
           right (if (string-empty-p right) "0" right))
     (or (< (length left) (length right))
